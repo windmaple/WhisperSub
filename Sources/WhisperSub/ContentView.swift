@@ -106,9 +106,9 @@ public struct ContentView: View {
                     HStack(spacing: 6) {
                         Text("WhisperSub")
                             .font(.system(size: 16, weight: .bold))
-                        neuralEngineBadge
+                        acceleratorHeaderBadge
                     }
-                    Text("Transcribe video, generate .SRT & burn subtitles on Apple Neural Engine")
+                    Text("Transcribe with Whisper or Qwen3-ASR, translate & review with Gemma 4")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
@@ -116,22 +116,30 @@ public struct ContentView: View {
 
             Spacer()
 
-            // Whisper Model Selector
+            // Transcription Model Selector (grouped by engine)
             HStack(spacing: 8) {
-                Label("Whisper Model:", systemImage: "cpu")
+                Label("Transcription Model:", systemImage: "waveform.badge.mic")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
 
                 Picker("", selection: $viewModel.selectedModel) {
-                    ForEach(WhisperModelOption.availableModels) { option in
-                        let isCached = transcriptionService.cachedModelIDs.contains(option.id)
-                        Text("\(option.displayName) (\(option.sizeDescription))\(isCached ? " ✓" : "")")
-                            .tag(option)
+                    Section("WhisperKit • Apple Neural Engine") {
+                        ForEach(WhisperModelOption.availableModels.filter { $0.engineKind == .whisperKitANE }) { option in
+                            Text("\(option.displayName) (\(option.sizeDescription))")
+                                .tag(option)
+                        }
+                    }
+                    Section("Qwen3-ASR • Apple Silicon") {
+                        ForEach(WhisperModelOption.availableModels.filter { $0.engineKind.isQwen3Family }) { option in
+                            Text("\(option.displayName) (\(option.sizeDescription))")
+                                .tag(option)
+                        }
                     }
                 }
                 .labelsHidden()
-                .frame(width: 290)
+                .frame(width: 320)
                 .disabled(viewModel.isBusy)
+                .help("Choose between WhisperKit (ANE), Qwen3-ASR 0.6B (Core AI ANE), and Qwen3-ASR 1.7B (LiteRT Metal GPU)")
             }
         }
         .padding(.horizontal, 18)
@@ -139,17 +147,18 @@ public struct ContentView: View {
         .background(.ultraThinMaterial)
     }
 
-    private var neuralEngineBadge: some View {
-        HStack(spacing: 4) {
-            Image(systemName: "bolt.fill")
+    private var acceleratorHeaderBadge: some View {
+        let usesGPU = viewModel.selectedModel.engineKind == .qwen3ASRLiteRTGPU
+        return HStack(spacing: 4) {
+            Image(systemName: usesGPU ? "sparkles.rectangle.stack.fill" : "bolt.fill")
                 .font(.system(size: 9, weight: .bold))
-            Text("Apple Neural Engine")
+            Text(usesGPU ? "ANE + Metal GPU" : "Apple Neural Engine")
                 .font(.system(size: 10, weight: .semibold))
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 2)
-        .background(Color.green.opacity(0.16))
-        .foregroundStyle(Color.green)
+        .background((usesGPU ? Color.purple : Color.green).opacity(0.16))
+        .foregroundStyle(usesGPU ? Color.purple : Color.green)
         .clipShape(Capsule())
     }
 
@@ -648,6 +657,66 @@ public struct ContentView: View {
 
     private var subtitleTranslationBar: some View {
         VStack(spacing: 7) {
+            // Row 1: Transcription Engine & Model Selection
+            HStack(spacing: 10) {
+                HStack(spacing: 5) {
+                    Image(systemName: "waveform.badge.mic")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(viewModel.selectedModel.engineKind.isQwen3Family ? Color.purple : Color.accentColor)
+                    Text("Transcribe:")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+
+                Picker("", selection: $viewModel.selectedASRFamily) {
+                    Text("Whisper").tag(ASREngineFamily.whisper)
+                    Text("Qwen3-ASR").tag(ASREngineFamily.qwen3ASR)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 195)
+                .disabled(viewModel.isBusy)
+                .help("Switch between OpenAI Whisper (ANE) and Qwen3-ASR (0.6B Core AI ANE / 1.7B LiteRT GPU)")
+
+                if viewModel.selectedASRFamily == .whisper {
+                    Picker("", selection: $viewModel.selectedModel) {
+                        ForEach(WhisperModelOption.availableModels.filter { $0.engineKind == .whisperKitANE }) { option in
+                            Text("\(option.displayName) (\(option.badge))")
+                                .tag(option)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 235)
+                    .disabled(viewModel.isBusy)
+                    .help("Select Whisper model size")
+                } else {
+                    Picker("", selection: $viewModel.selectedModel) {
+                        ForEach(WhisperModelOption.availableModels.filter { $0.engineKind.isQwen3Family }) { option in
+                            Text("\(option.displayName) (\(option.sizeDescription))")
+                                .tag(option)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 270)
+                    .disabled(viewModel.isBusy)
+                    .help("Select Qwen3-ASR size (0.6B runs on Apple Neural Engine, 1.7B runs on Metal GPU)")
+                }
+
+                let isASRCached = transcriptionService.cachedModelIDs.contains(viewModel.selectedModel.id)
+                Text(isASRCached ? "Downloaded" : "Will download")
+                    .font(.system(size: 10, weight: .semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background((isASRCached ? Color.green : Color.orange).opacity(0.16))
+                    .foregroundStyle(isASRCached ? Color.green : Color.orange)
+                    .clipShape(Capsule())
+
+                Spacer()
+            }
+
+            Divider()
+                .opacity(0.5)
+
+            // Row 2: Translation Controls
             HStack(spacing: 10) {
                 HStack(spacing: 5) {
                     Image(systemName: "globe")
@@ -689,7 +758,7 @@ public struct ContentView: View {
                     .disabled(viewModel.isBusy)
                     .help("Reveal subtitles progressively word-by-word, aligned to the spoken voice in preview, burned video, and .SRT export")
 
-                if viewModel.targetLanguage.id == "en" && viewModel.subtitleDisplayMode == .translatedOnly {
+                if viewModel.selectedModel.engineKind == .whisperKitANE && viewModel.targetLanguage.id == "en" && viewModel.subtitleDisplayMode == .translatedOnly {
                     Toggle("Whisper Audio→EN", isOn: $viewModel.useWhisperDirectAudioTranslate)
                         .toggleStyle(.checkbox)
                         .font(.system(size: 11))
@@ -708,7 +777,7 @@ public struct ContentView: View {
                 .controlSize(.small)
                 .buttonStyle(.bordered)
                 .disabled(viewModel.cues.isEmpty || viewModel.isBusy)
-                .help("Translate current subtitle cues into \(viewModel.targetLanguage.displayName)")
+                .help("Translate current subtitle cues into \(viewModel.targetLanguage.displayName) on-device with \(viewModel.selectedGemmaModel.shortName)")
 
                 if viewModel.hasTranslatedCues {
                     Button("Clear") {
@@ -734,15 +803,23 @@ public struct ContentView: View {
 
                 Picker("", selection: $viewModel.selectedGemmaModel) {
                     ForEach(GemmaModelOption.availableModels) { option in
-                        let isCached = gemmaReviewService.cachedModelIDs.contains(option.id)
-                        Text("\(option.displayName) (\(option.sizeDescription))\(isCached ? " ✓" : "")")
+                        Text("\(option.displayName) (\(option.sizeDescription))")
                             .tag(option)
                     }
                 }
                 .labelsHidden()
                 .frame(width: 265)
                 .disabled(viewModel.isBusy)
-                .help("Choose Gemma 4 CoreML model (runs natively on Apple Neural Engine)")
+                .help("Gemma 4 LiteRT-LM model (runs natively on Apple Neural Engine via Core AI)")
+
+                let isGemmaCached = gemmaReviewService.cachedModelIDs.contains(viewModel.selectedGemmaModel.id)
+                Text(isGemmaCached ? "Downloaded" : "Will download")
+                    .font(.system(size: 10, weight: .semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background((isGemmaCached ? Color.green : Color.orange).opacity(0.16))
+                    .foregroundStyle(isGemmaCached ? Color.green : Color.orange)
+                    .clipShape(Capsule())
 
                 TextField("Style / terminology notes (optional)…", text: $viewModel.gemmaCustomInstructions)
                     .font(.system(size: 11))
@@ -755,7 +832,7 @@ public struct ContentView: View {
                     .toggleStyle(.checkbox)
                     .font(.system(size: 11, weight: .medium))
                     .disabled(viewModel.isBusy)
-                    .help("Automatically review and revise translations with Gemma 4 after translation completes")
+                    .help("Automatically review and revise subtitles with Gemma 4 after transcription or translation completes")
 
                 Spacer()
 
@@ -769,7 +846,7 @@ public struct ContentView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.indigo)
                 .disabled(viewModel.cues.isEmpty || viewModel.isBusy)
-                .help("Use \(viewModel.selectedGemmaModel.displayName) to review and revise subtitle translations for accuracy, phrasing, and subtitle conciseness")
+                .help("Use \(viewModel.selectedGemmaModel.displayName) to review and revise subtitles (original transcript or translations) without forcing translation")
 
                 if viewModel.hasGemmaRevisions {
                     Button("Revert") {
@@ -777,7 +854,7 @@ public struct ContentView: View {
                     }
                     .controlSize(.small)
                     .disabled(viewModel.isBusy)
-                    .help("Revert Gemma 4 revisions back to the initial draft translation")
+                    .help("Revert Gemma 4 revisions back to the pre-review draft")
                 }
             }
         }
@@ -793,12 +870,16 @@ public struct ContentView: View {
 
     private var transcribeButtonTitle: String {
         let willClip = viewModel.hasUnappliedClipChanges && viewModel.hasCustomClipRange
-        let willTranslate = viewModel.autoTranslateOnTranscribe || viewModel.autoReviewWithGemma || (viewModel.useWhisperDirectAudioTranslate && viewModel.targetLanguage.id == "en" && viewModel.subtitleDisplayMode == .translatedOnly)
+        let willTranslate = viewModel.autoTranslateOnTranscribe || (viewModel.selectedModel.engineKind == .whisperKitANE && viewModel.useWhisperDirectAudioTranslate && viewModel.targetLanguage.id == "en" && viewModel.subtitleDisplayMode == .translatedOnly)
         switch (willClip, willTranslate, viewModel.autoReviewWithGemma) {
-        case (true, _, true):
+        case (true, true, true):
+            return "1. Clip, Transcribe, Translate & Review"
+        case (true, false, true):
             return "1. Clip, Transcribe & Gemma Review"
-        case (false, _, true):
+        case (false, true, true):
             return "1. Transcribe, Translate & Gemma Review"
+        case (false, false, true):
+            return "1. Transcribe & Gemma Review"
         case (true, true, false):
             return "1. Clip, Transcribe & Translate"
         case (true, false, false):
@@ -992,11 +1073,11 @@ public struct ContentView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
                         if case .translating(let completed, let total, let lang) = translationService.state {
-                            Text("Translating subtitles to \(lang)… (\(completed)/\(total))")
+                            Text("Translating subtitles to \(lang) with \(viewModel.selectedGemmaModel.shortName)… (\(completed)/\(total))")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                         } else {
-                            Text("Translating subtitles to \(viewModel.targetLanguage.displayName)…")
+                            Text("Translating subtitles to \(viewModel.targetLanguage.displayName) with \(viewModel.selectedGemmaModel.shortName)…")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                         }
@@ -1032,7 +1113,7 @@ public struct ContentView: View {
                 HStack(spacing: 8) {
                     ProgressView()
                         .controlSize(.small)
-                    Text("Loading \(modelName) onto Apple Neural Engine…")
+                    Text("Loading \(modelName) onto Apple Neural Engine (Core AI)…")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
@@ -1057,7 +1138,7 @@ public struct ContentView: View {
                 if viewModel.isReviewingWithGemma {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
-                            Text("✨ \(viewModel.selectedGemmaModel.shortName) reviewing & revising translations…")
+                            Text("✨ \(viewModel.selectedGemmaModel.shortName) reviewing & revising subtitles…")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                             Spacer()
@@ -1533,7 +1614,7 @@ private struct EditableSubtitleCueRow: View {
             if cue.hasTranslation || viewModel.translatedLanguage != nil {
                 translatedEditorView
             }
-            if cue.wasRevisedByGemma, let draft = cue.preReviewTranslatedText {
+            if cue.wasRevisedByGemma, let draft = cue.gemmaRevisionDraftText {
                 Text("Draft: \(draft)")
                     .font(.system(size: 10.5))
                     .foregroundStyle(.tertiary)
@@ -1548,7 +1629,7 @@ private struct EditableSubtitleCueRow: View {
             } else {
                 originalEditorView(isSecondary: false)
             }
-            if cue.wasRevisedByGemma, let draft = cue.preReviewTranslatedText {
+            if cue.wasRevisedByGemma, let draft = cue.gemmaRevisionDraftText {
                 Text("Draft: \(draft)")
                     .font(.system(size: 10.5))
                     .foregroundStyle(.tertiary)
@@ -1558,6 +1639,13 @@ private struct EditableSubtitleCueRow: View {
 
         case .originalOnly:
             originalEditorView(isSecondary: false)
+            if cue.wasRevisedByGemma, let draft = cue.gemmaRevisionDraftText {
+                Text("Draft: \(draft)")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
     }
 

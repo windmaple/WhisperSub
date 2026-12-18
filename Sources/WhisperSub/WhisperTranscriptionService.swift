@@ -19,11 +19,16 @@ public final class WhisperTranscriptionService: ObservableObject {
     @Published public private(set) var cachedModelIDs: Set<String> = []
 
     private var whisperKit: WhisperKit?
+    private var qwen3Engine: LiteRTQwen3ASREngine?
+    private var qwen3CoreAIEngine: Qwen3CoreAIANEEngine?
+    private var activeDownloadSession: URLSession?
     private let storageBaseURL: URL
     nonisolated(unsafe) private var isCancelled: Bool = false
 
     public func cancel() {
         isCancelled = true
+        activeDownloadSession?.invalidateAndCancel()
+        activeDownloadSession = nil
         state = .idle
     }
 
@@ -55,21 +60,78 @@ public final class WhisperTranscriptionService: ObservableObject {
         return folderURL
     }
 
-    /// Checks which WhisperKit models are already downloaded on disk.
+    private func localQwen3ModelFile(for option: WhisperModelOption) -> URL? {
+        guard option.engineKind == .qwen3ASRLiteRTGPU,
+              let repoID = option.repoID,
+              let fileName = option.modelFileName else {
+            return nil
+        }
+        let fileURL = storageBaseURL
+            .appendingPathComponent("models", isDirectory: true)
+            .appendingPathComponent(repoID, isDirectory: true)
+            .appendingPathComponent(fileName, isDirectory: false)
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+              let size = attrs[.size] as? NSNumber,
+              size.int64Value > 100_000_000 else {
+            return nil
+        }
+        return fileURL
+    }
+
+    private func localQwen3CoreAIFolder(for option: WhisperModelOption) -> URL? {
+        guard option.engineKind == .qwen3ASRCoreAIANE,
+              let repoID = option.repoID else {
+            return nil
+        }
+        let folderURL = storageBaseURL
+            .appendingPathComponent("models", isDirectory: true)
+            .appendingPathComponent(repoID, isDirectory: true)
+        return Qwen3CoreAIModelLayout.isComplete(in: folderURL) ? folderURL : nil
+    }
+
+    /// Checks which ASR models (WhisperKit, Qwen3-ASR Core AI ANE, and Qwen3-ASR LiteRT GPU) are already downloaded on disk.
     public func refreshCachedModels() {
         var found: Set<String> = []
         for option in WhisperModelOption.availableModels {
-            if localModelFolder(for: option.id) != nil {
-                found.insert(option.id)
+            switch option.engineKind {
+            case .whisperKitANE:
+                if localModelFolder(for: option.id) != nil {
+                    found.insert(option.id)
+                }
+            case .qwen3ASRCoreAIANE:
+                if localQwen3CoreAIFolder(for: option) != nil {
+                    found.insert(option.id)
+                }
+            case .qwen3ASRLiteRTGPU:
+                if localQwen3ModelFile(for: option) != nil {
+                    found.insert(option.id)
+                }
             }
         }
         cachedModelIDs = found
     }
 
-    /// Downloads (if needed) and loads the selected Whisper model onto the Apple Neural Engine.
+    /// Downloads (if needed) and loads the selected ASR model.
     public func prepareModel(_ modelOption: WhisperModelOption) async throws {
+        switch modelOption.engineKind {
+        case .qwen3ASRCoreAIANE:
+            try await prepareQwen3CoreAIModel(modelOption)
+            return
+        case .qwen3ASRLiteRTGPU:
+            try await prepareQwen3ASRModel(modelOption)
+            return
+        case .whisperKitANE:
+            break
+        }
+
         if loadedModelID == modelOption.id, let whisperKit, whisperKit.modelState == .loaded {
             return
+        }
+
+        if qwen3Engine != nil || qwen3CoreAIEngine != nil {
+            qwen3Engine = nil
+            qwen3CoreAIEngine = nil
+            loadedModelID = nil
         }
 
         if let existing = whisperKit {
@@ -137,6 +199,134 @@ public final class WhisperTranscriptionService: ObservableObject {
         self.loadedModelID = modelOption.id
     }
 
+    private func prepareQwen3ASRModel(_ modelOption: WhisperModelOption) async throws {
+        if loadedModelID == modelOption.id, qwen3Engine != nil {
+            return
+        }
+
+        if let existing = whisperKit {
+            await existing.unloadModels()
+            self.whisperKit = nil
+            self.loadedModelID = nil
+        }
+        if qwen3CoreAIEngine != nil {
+            self.qwen3CoreAIEngine = nil
+            self.loadedModelID = nil
+        }
+
+        let modelFileURL: URL
+        if let cachedFile = localQwen3ModelFile(for: modelOption) {
+            modelFileURL = cachedFile
+        } else {
+            guard let repoID = modelOption.repoID,
+                  let fileName = modelOption.modelFileName,
+                  let remoteURL = URL(string: "https://huggingface.co/\(repoID)/resolve/main/\(fileName)") else {
+                throw NSError(domain: "WhisperSub.Qwen3ASR", code: 10, userInfo: [
+                    NSLocalizedDescriptionKey: "Invalid Hugging Face URL configuration for \(modelOption.displayName)."
+                ])
+            }
+
+            let destinationURL = storageBaseURL
+                .appendingPathComponent("models", isDirectory: true)
+                .appendingPathComponent(repoID, isDirectory: true)
+                .appendingPathComponent(fileName, isDirectory: false)
+
+            state = .downloadingModel(progress: 0.0, modelName: modelOption.displayName)
+            let delegate = Qwen3ASRFileDownloadDelegate(
+                destinationURL: destinationURL,
+                estimatedBytes: modelOption.estimatedBytes,
+                progressHandler: { [weak self] fraction in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if case .downloadingModel = self.state {
+                            self.state = .downloadingModel(progress: fraction, modelName: modelOption.displayName)
+                        }
+                    }
+                }
+            )
+            defer { activeDownloadSession = nil }
+            modelFileURL = try await delegate.start(url: remoteURL) { [weak self] session in
+                Task { @MainActor [weak self] in
+                    self?.activeDownloadSession = session
+                }
+            }
+            refreshCachedModels()
+        }
+
+        try Task.checkCancellation()
+        if isCancelled { throw CancellationError() }
+
+        state = .loadingModel(modelName: modelOption.displayName)
+        qwen3Engine = nil
+        loadedModelID = nil
+
+        let cacheDir = storageBaseURL
+            .appendingPathComponent("litert_cache", isDirectory: true)
+            .appendingPathComponent(modelOption.id, isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+
+        let engine = try await Task.detached(priority: .userInitiated) {
+            try LiteRTQwen3ASREngine(
+                modelPath: modelFileURL.path,
+                cacheDir: cacheDir.path,
+                maxNumTokens: 1024
+            )
+        }.value
+
+        self.qwen3Engine = engine
+        self.loadedModelID = modelOption.id
+    }
+
+    private func prepareQwen3CoreAIModel(_ modelOption: WhisperModelOption) async throws {
+        if loadedModelID == modelOption.id, qwen3CoreAIEngine != nil {
+            return
+        }
+
+        if let existing = whisperKit {
+            await existing.unloadModels()
+            self.whisperKit = nil
+            self.loadedModelID = nil
+        }
+        if qwen3Engine != nil {
+            self.qwen3Engine = nil
+            self.loadedModelID = nil
+        }
+
+        guard let repoID = modelOption.repoID else {
+            throw NSError(domain: "WhisperSub.Qwen3CoreAI", code: 20, userInfo: [
+                NSLocalizedDescriptionKey: "Missing Hugging Face repo configuration for \(modelOption.displayName)."
+            ])
+        }
+
+        let folderURL = storageBaseURL
+            .appendingPathComponent("models", isDirectory: true)
+            .appendingPathComponent(repoID, isDirectory: true)
+
+        if !Qwen3CoreAIModelLayout.isComplete(in: folderURL) {
+            state = .downloadingModel(progress: 0.0, modelName: modelOption.displayName)
+            try await Qwen3CoreAIModelLayout.downloadIfNeeded(into: folderURL) { [weak self] fraction in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if case .downloadingModel = self.state {
+                        self.state = .downloadingModel(progress: fraction, modelName: modelOption.displayName)
+                    }
+                }
+            }
+            refreshCachedModels()
+        }
+
+        try Task.checkCancellation()
+        if isCancelled { throw CancellationError() }
+
+        state = .loadingModel(modelName: modelOption.displayName)
+        qwen3CoreAIEngine = nil
+        loadedModelID = nil
+
+        let engine = try await Qwen3CoreAIANEEngine(modelFolderURL: folderURL)
+        self.qwen3CoreAIEngine = engine
+        self.loadedModelID = modelOption.id
+    }
+
     /// Ensures `config.json`, `tokenizer_config.json`, and `tokenizer.json` are present inside `modelFolderURL`
     /// so `WhisperKit` loads the tokenizer directly from disk without relying on `HubApi.snapshot` metadata headers.
     nonisolated private static func ensureLocalTokenizerFiles(in modelFolderURL: URL, variantID: String) async throws {
@@ -200,7 +390,7 @@ public final class WhisperTranscriptionService: ObservableObject {
         return "openai/whisper-base"
     }
 
-    /// Transcribes (or translates speech-to-English) a video file on the Apple Neural Engine and returns formatted `SubtitleCue`s.
+    /// Transcribes a video file using the selected ASR model (WhisperKit ANE or Qwen3-ASR LiteRT GPU) and returns formatted `SubtitleCue`s.
     public func transcribeVideo(
         videoURL: URL,
         modelOption: WhisperModelOption,
@@ -214,12 +404,6 @@ public final class WhisperTranscriptionService: ObservableObject {
             try Task.checkCancellation()
             if isCancelled { throw CancellationError() }
 
-            guard let pipe = whisperKit else {
-                throw NSError(domain: "WhisperSub", code: 1, userInfo: [
-                    NSLocalizedDescriptionKey: "WhisperKit failed to initialize."
-                ])
-            }
-
             state = .extractingAudio
             let audioURL = try await VideoSubtitleBurner.extractAudioToTempWAV(from: videoURL)
             defer {
@@ -230,6 +414,20 @@ public final class WhisperTranscriptionService: ObservableObject {
 
             try Task.checkCancellation()
             if isCancelled { throw CancellationError() }
+
+            if modelOption.engineKind.isQwen3Family {
+                return try await transcribeAudioWithQwen3ASR(
+                    audioURL: audioURL,
+                    modelOption: modelOption,
+                    onPartialCues: onPartialCues
+                )
+            }
+
+            guard let pipe = whisperKit else {
+                throw NSError(domain: "WhisperSub", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "WhisperKit failed to initialize."
+                ])
+            }
 
             state = .transcribing(liveText: "Detecting spoken language on Apple Neural Engine…")
 
@@ -328,6 +526,144 @@ public final class WhisperTranscriptionService: ObservableObject {
             state = .failed(error.localizedDescription)
             throw error
         }
+    }
+
+    /// Transcribes a 16 kHz mono WAV file with Qwen3-ASR (`0.6B` Core AI ANE or `1.7B` LiteRT Metal GPU) using energy-VAD chunking.
+    private func transcribeAudioWithQwen3ASR(
+        audioURL: URL,
+        modelOption: WhisperModelOption,
+        onPartialCues: (@Sendable ([SubtitleCue]) -> Void)?
+    ) async throws -> [SubtitleCue] {
+        let isCoreAI = modelOption.engineKind == .qwen3ASRCoreAIANE
+        if isCoreAI {
+            guard qwen3CoreAIEngine != nil else {
+                throw NSError(domain: "WhisperSub.Qwen3CoreAI", code: 11, userInfo: [
+                    NSLocalizedDescriptionKey: "\(modelOption.displayName) failed to initialize."
+                ])
+            }
+        } else {
+            guard qwen3Engine != nil else {
+                throw NSError(domain: "WhisperSub.Qwen3ASR", code: 11, userInfo: [
+                    NSLocalizedDescriptionKey: "\(modelOption.displayName) failed to initialize."
+                ])
+            }
+        }
+
+        state = .transcribing(liveText: "Analyzing speech segments for \(modelOption.displayName) (\(modelOption.engineKind.acceleratorLabel))…")
+        let transcribeStart = CFAbsoluteTimeGetCurrent()
+
+        let targetChunkSec = modelOption.targetChunkSeconds
+        let maxChunkSec = modelOption.maxAudioWindowSeconds
+        let (pcmAudio, chunks) = try await Task.detached(priority: .userInitiated) {
+            let audio = try Qwen3AudioVADChunker.readPCM16MonoWAV(from: audioURL)
+            let segments = Qwen3AudioVADChunker.segmentSpeechChunks(
+                audio: audio,
+                targetChunkSeconds: targetChunkSec,
+                maxChunkSeconds: maxChunkSec
+            )
+            return (audio, segments)
+        }.value
+
+        try Task.checkCancellation()
+        if isCancelled { throw CancellationError() }
+
+        guard !chunks.isEmpty else {
+            state = .completed(cueCount: 0, speedFactor: 0)
+            return []
+        }
+
+        var allCues: [SubtitleCue] = []
+        var detectedLanguage: String?
+
+        for (chunkIndex, chunk) in chunks.enumerated() {
+            try Task.checkCancellation()
+            if isCancelled { throw CancellationError() }
+
+            let sampleSlice = pcmAudio.samples[chunk.startSample..<chunk.endSample]
+            let langLabel = detectedLanguage.map { " (\($0))" } ?? ""
+            let shortAccel = isCoreAI ? "ANE" : "GPU"
+            state = .transcribing(
+                liveText: "\(modelOption.displayName) \(shortAccel) chunk \(chunkIndex + 1)/\(chunks.count)\(langLabel) [\(SRTFormatter.formatShortTimestamp(chunk.startTime))-\(SRTFormatter.formatShortTimestamp(chunk.endTime))]…"
+            )
+
+            let output: LiteRTQwen3ASREngine.TranscriptionChunkOutput
+            if isCoreAI, let coreAIEngine = qwen3CoreAIEngine {
+                output = try await coreAIEngine.transcribeSamples(sampleSlice, maxOutputTokens: 384)
+            } else if let litertEngine = qwen3Engine {
+                let chunkWavURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("whispersub_qwen3_chunk_\(UUID().uuidString).wav")
+                defer {
+                    try? FileManager.default.removeItem(at: chunkWavURL)
+                }
+                try Qwen3AudioVADChunker.writePCM16MonoWAV(
+                    samples: sampleSlice,
+                    sampleRate: pcmAudio.sampleRate,
+                    to: chunkWavURL
+                )
+                output = try await litertEngine.transcribeAudioWAV(at: chunkWavURL.path, maxOutputTokens: 512)
+            } else {
+                throw NSError(domain: "WhisperSub.Qwen3ASR", code: 12, userInfo: [
+                    NSLocalizedDescriptionKey: "\(modelOption.displayName) engine is not loaded."
+                ])
+            }
+            try Task.checkCancellation()
+            if isCancelled { throw CancellationError() }
+
+            if detectedLanguage == nil, let lang = output.language, !lang.isEmpty {
+                detectedLanguage = lang
+            }
+
+            guard !output.text.isEmpty else { continue }
+
+            let chunkCues = Qwen3ASRCueBuilder.buildCues(
+                for: output.text,
+                chunk: chunk,
+                startingID: allCues.count + 1
+            )
+            if !chunkCues.isEmpty {
+                allCues.append(contentsOf: chunkCues)
+                let previewText = chunkCues.last?.text ?? output.text
+                state = .transcribing(
+                    liveText: "[\(chunkIndex + 1)/\(chunks.count)] \(previewText)"
+                )
+                onPartialCues?(allCues)
+            }
+        }
+
+        // Prevent any cue overlap and ensure sequential IDs
+        if allCues.count >= 2 {
+            for i in 0..<(allCues.count - 1) {
+                let nextStart = allCues[i + 1].startTime
+                if allCues[i].endTime > nextStart && nextStart > allCues[i].startTime + 0.06 {
+                    allCues[i].endTime = nextStart
+                    if let timings = allCues[i].wordTimings {
+                        allCues[i].wordTimings = SubtitleCue.normalizeWordTimings(
+                            timings,
+                            cueStart: allCues[i].startTime,
+                            cueEnd: allCues[i].endTime
+                        )
+                    }
+                }
+            }
+        }
+        for i in allCues.indices {
+            allCues[i] = SubtitleCue(
+                id: i + 1,
+                startTime: allCues[i].startTime,
+                endTime: allCues[i].endTime,
+                text: allCues[i].text,
+                translatedText: allCues[i].translatedText,
+                preReviewText: allCues[i].preReviewText,
+                preReviewTranslatedText: allCues[i].preReviewTranslatedText,
+                isReviewedByGemma: allCues[i].isReviewedByGemma,
+                wordTimings: allCues[i].wordTimings
+            )
+        }
+
+        let elapsed = max(0.01, CFAbsoluteTimeGetCurrent() - transcribeStart)
+        let speedFactor = pcmAudio.durationSeconds / elapsed
+        state = .completed(cueCount: allCues.count, speedFactor: speedFactor)
+        return allCues
     }
 
     /// Converts WhisperKit `TranscriptionResult` segments into clean, voice-aligned `SubtitleCue`s with per-word DTW timings.

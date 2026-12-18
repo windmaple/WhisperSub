@@ -23,7 +23,7 @@ struct WhisperSubMain {
     @MainActor
     private static func runCLIMode(args: [String]) async {
         guard let inputPath = args.first else {
-            fputs("Usage: WhisperSub --cli <input-video> [--start <time>] [--end <time>] [--shorts|--aspect 9:16] [--crop-focus <0..1>] [--clip-out <clip.mp4>] [--translate <lang>] [--bilingual] [--word-by-word|--no-word-by-word] [--whisper-translate] [--gemma-review] [--gemma-model <e4b|e2b>] [--gemma-prompt <notes>] [--srt <out.srt>] [--burn <out.mp4>] [--burn-only] [--model <model_id>]\n", stderr)
+            fputs("Usage: WhisperSub --cli <input-video> [--start <time>] [--end <time>] [--shorts|--aspect 9:16] [--crop-focus <0..1>] [--clip-out <clip.mp4>] [--translate <lang>] [--bilingual] [--word-by-word|--no-word-by-word] [--whisper-translate] [--gemma-review] [--gemma-model <e2b-ane>] [--gemma-prompt <notes>] [--srt <out.srt>] [--burn <out.mp4>] [--burn-only] [--model <model_id>]\n", stderr)
             exit(1)
         }
 
@@ -97,7 +97,6 @@ struct WhisperSubMain {
             case "--gemma-review":
                 gemmaReviewEnabled = true
             case "--gemma-model":
-                gemmaReviewEnabled = true
                 if i + 1 < args.count {
                     if let resolved = GemmaModelOption.resolve(args[i + 1]) {
                         gemmaModelOption = resolved
@@ -126,7 +125,7 @@ struct WhisperSubMain {
             case "--model":
                 if i + 1 < args.count {
                     let requested = args[i + 1]
-                    if let match = WhisperModelOption.availableModels.first(where: { $0.id == requested || $0.id.hasSuffix(requested) }) {
+                    if let match = WhisperModelOption.resolve(requested) {
                         modelOption = match
                     }
                     i += 1
@@ -192,43 +191,42 @@ struct WhisperSubMain {
                 print("📝 Loaded \(cues.count) existing subtitle segment(s) from: \(srtOutURL.path)")
             } else {
                 let service = WhisperTranscriptionService()
-                let directAudioTranslate = whisperDirectTranslate && !bilingualMode && (translateLangArg == nil || translateLangArg?.lowercased() == "en")
+                let directAudioTranslate = modelOption.engineKind == .whisperKitANE && whisperDirectTranslate && !bilingualMode && (translateLangArg == nil || translateLangArg?.lowercased() == "en")
+                let accelLabel = modelOption.engineKind.acceleratorLabel
                 if directAudioTranslate {
-                    print("🧠 Translating speech-to-English on Apple Neural Engine using \(modelOption.displayName) (\(modelOption.id))...")
+                    print("🧠 Translating speech-to-English on \(accelLabel) using \(modelOption.displayName) (\(modelOption.id))...")
                 } else {
-                    print("🧠 Transcribing on Apple Neural Engine using \(modelOption.displayName) (\(modelOption.id))...")
+                    print("🧠 Transcribing on \(accelLabel) using \(modelOption.displayName) (\(modelOption.id))...")
                 }
+                let asrStart = CFAbsoluteTimeGetCurrent()
                 cues = try await service.transcribeVideo(
                     videoURL: activeVideoURL,
                     modelOption: modelOption,
                     translateToEnglish: directAudioTranslate
                 )
-                print("✅ Transcribed \(cues.count) subtitle segment(s).")
+                let asrElapsed = CFAbsoluteTimeGetCurrent() - asrStart
+                print(String(format: "✅ Transcribed %d subtitle segment(s) in %.2fs.", cues.count, asrElapsed))
             }
 
-            let effectiveTranslateLang = translateLangArg ?? (gemmaReviewEnabled ? TranslationLanguage.defaultLanguage.id : nil)
-            if let rawLang = effectiveTranslateLang {
+            let gemmaService = GemmaReviewService()
+            var activeTargetLang: TranslationLanguage?
+            if let rawLang = translateLangArg {
                 let targetLang = TranslationLanguage.resolve(rawLang)
                     ?? TranslationLanguage(id: rawLang, displayName: rawLang, nativeName: rawLang)
-                let directAudioTranslate = whisperDirectTranslate && !bilingualMode && targetLang.id.lowercased() == "en" && !burnOnly
+                activeTargetLang = targetLang
+                let directAudioTranslate = modelOption.engineKind == .whisperKitANE && whisperDirectTranslate && !bilingualMode && targetLang.id.lowercased() == "en" && !burnOnly
                 if !directAudioTranslate {
-                    print("🌐 Translating \(cues.count) subtitle segment(s) to \(targetLang.fullDisplayName) (\(displayMode.compactLabel))...")
-                    let translator = SubtitleTranslationService()
-                    cues = try await translator.translateCues(cues, to: targetLang)
-                    print("✅ Translated \(cues.count) subtitle segment(s) to \(targetLang.displayName).")
-                }
-
-                if gemmaReviewEnabled {
-                    print("✨ Reviewing & revising \(cues.count) subtitle translation(s) with \(gemmaModelOption.displayName)...")
-                    let reviewer = GemmaReviewService()
-                    let reviewResult = try await reviewer.reviewAndReviseCues(
+                    print("🌐 Translating \(cues.count) subtitle segment(s) to \(targetLang.fullDisplayName) (\(displayMode.compactLabel)) with \(gemmaModelOption.displayName)...")
+                    let translator = SubtitleTranslationService(gemmaService: gemmaService)
+                    cues = try await translator.translateCues(
                         cues,
-                        targetLanguage: targetLang,
+                        to: targetLang,
                         modelOption: gemmaModelOption,
                         customInstructions: gemmaCustomPrompt
                     )
-                    cues = reviewResult.cues
-                    print("✅ \(gemmaModelOption.shortName) reviewed \(cues.count) cues and revised \(reviewResult.revisedCount) segment(s).")
+                    let loadSec = String(format: "%.2f", translator.lastLoadDurationSeconds)
+                    let transSec = String(format: "%.2f", translator.lastTranslationDurationSeconds)
+                    print("✅ \(gemmaModelOption.shortName) translated \(cues.count) subtitle segment(s) to \(targetLang.displayName) (load: \(loadSec)s, translate: \(transSec)s).")
                 }
 
                 if !explicitSRT && !burnOnly {
@@ -238,7 +236,22 @@ struct WhisperSubMain {
                 }
             }
 
-            if !burnOnly || effectiveTranslateLang != nil {
+            if gemmaReviewEnabled {
+                let reviewingTranslations = cues.contains(where: { $0.hasTranslation })
+                print("✨ Reviewing & revising \(cues.count) \(reviewingTranslations ? "subtitle translation(s)" : "subtitle cue(s)") with \(gemmaModelOption.displayName)...")
+                let reviewResult = try await gemmaService.reviewAndReviseCues(
+                    cues,
+                    targetLanguage: activeTargetLang,
+                    modelOption: gemmaModelOption,
+                    customInstructions: gemmaCustomPrompt
+                )
+                cues = reviewResult.cues
+                let loadSec = String(format: "%.2f", gemmaService.lastLoadDurationSeconds)
+                let reviewSec = String(format: "%.2f", gemmaService.lastReviewDurationSeconds)
+                print("✅ \(gemmaModelOption.shortName) reviewed \(cues.count) cues and revised \(reviewResult.revisedCount) segment(s) (load: \(loadSec)s, review: \(reviewSec)s).")
+            }
+
+            if !burnOnly || translateLangArg != nil || gemmaReviewEnabled {
                 let srtContent = SRTFormatter.format(cues: cues, displayMode: displayMode, wordByWord: wordByWord)
                 try srtContent.write(to: srtOutURL, atomically: true, encoding: .utf8)
                 print("📝 Saved .SRT file (\(displayMode.compactLabel)\(wordByWord ? ", word-by-word" : "")) to: \(srtOutURL.path)")
@@ -317,6 +330,21 @@ struct WhisperSubGUIApp: App {
                 }
                 .keyboardShortcut("t", modifiers: [.command])
                 .disabled(viewModel.videoURL == nil || viewModel.isBusy)
+
+                Menu("Transcription Model") {
+                    ForEach(WhisperModelOption.availableModels) { option in
+                        Button {
+                            viewModel.selectedModel = option
+                        } label: {
+                            if viewModel.selectedModel == option {
+                                Label("\(option.displayName) (\(option.sizeDescription))", systemImage: "checkmark")
+                            } else {
+                                Text("\(option.displayName) (\(option.sizeDescription))")
+                            }
+                        }
+                    }
+                }
+                .disabled(viewModel.isBusy)
 
                 Button("Translate Subtitles") {
                     viewModel.translateCurrentSubtitles()

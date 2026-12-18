@@ -157,6 +157,7 @@ public struct SubtitleCue: Identifiable, Codable, Equatable, Hashable, Sendable 
     public var endTime: TimeInterval
     public var text: String
     public var translatedText: String?
+    public var preReviewText: String?
     public var preReviewTranslatedText: String?
     public var isReviewedByGemma: Bool
     public var wordTimings: [SubtitleWordTiming]?
@@ -171,6 +172,7 @@ public struct SubtitleCue: Identifiable, Codable, Equatable, Hashable, Sendable 
         endTime: TimeInterval,
         text: String,
         translatedText: String? = nil,
+        preReviewText: String? = nil,
         preReviewTranslatedText: String? = nil,
         isReviewedByGemma: Bool = false,
         wordTimings: [SubtitleWordTiming]? = nil,
@@ -183,6 +185,8 @@ public struct SubtitleCue: Identifiable, Codable, Equatable, Hashable, Sendable 
         self.text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedTranslation = translatedText?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.translatedText = (trimmedTranslation?.isEmpty == false) ? trimmedTranslation : nil
+        let trimmedPreReviewOrig = preReviewText?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.preReviewText = (trimmedPreReviewOrig?.isEmpty == false) ? trimmedPreReviewOrig : nil
         let trimmedPreReview = preReviewTranslatedText?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.preReviewTranslatedText = (trimmedPreReview?.isEmpty == false) ? trimmedPreReview : nil
         self.isReviewedByGemma = isReviewedByGemma
@@ -201,15 +205,35 @@ public struct SubtitleCue: Identifiable, Codable, Equatable, Hashable, Sendable 
     }
 
     public var wasRevisedByGemma: Bool {
-        guard isReviewedByGemma,
-              let pre = preReviewTranslatedText?.trimmingCharacters(in: .whitespacesAndNewlines),
-              let cur = translatedText?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !pre.isEmpty,
-              !cur.isEmpty
-        else {
-            return false
+        guard isReviewedByGemma else { return false }
+        if let preTrans = preReviewTranslatedText?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let curTrans = translatedText?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !preTrans.isEmpty,
+           !curTrans.isEmpty,
+           preTrans != curTrans {
+            return true
         }
-        return pre != cur
+        if let preOrig = preReviewText?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !preOrig.isEmpty,
+           preOrig != text.trimmingCharacters(in: .whitespacesAndNewlines) {
+            return true
+        }
+        return false
+    }
+
+    public var gemmaRevisionDraftText: String? {
+        if let preTrans = preReviewTranslatedText?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let curTrans = translatedText?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !preTrans.isEmpty,
+           preTrans != curTrans {
+            return preTrans
+        }
+        if let preOrig = preReviewText?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !preOrig.isEmpty,
+           preOrig != text.trimmingCharacters(in: .whitespacesAndNewlines) {
+            return preOrig
+        }
+        return nil
     }
 
     public func displayText(for mode: SubtitleDisplayMode) -> String {
@@ -459,7 +483,9 @@ public struct SubtitleCue: Identifiable, Codable, Equatable, Hashable, Sendable 
 
         var rawRanges: [Range<String.Index>] = []
         tokenizer.enumerateTokens(in: trimmed.startIndex..<trimmed.endIndex) { range, _ in
-            rawRanges.append(range)
+            if range.lowerBound < range.upperBound {
+                rawRanges.append(range)
+            }
             return true
         }
 
@@ -467,11 +493,20 @@ public struct SubtitleCue: Identifiable, Codable, Equatable, Hashable, Sendable 
             return [trimmed]
         }
 
-        // Merge contractions and hyphenated compounds (e.g. "don't", "we're", "word-by-word") into single words
+        rawRanges.sort {
+            if $0.lowerBound != $1.lowerBound { return $0.lowerBound < $1.lowerBound }
+            return $0.upperBound < $1.upperBound
+        }
+
+        // Merge overlapping tokens, contractions, and hyphenated compounds (e.g. "don't", "we're", "word-by-word")
         let joiners = CharacterSet(charactersIn: "'’`-")
         var mergedRanges: [Range<String.Index>] = [rawRanges[0]]
         for range in rawRanges.dropFirst() {
             let prev = mergedRanges[mergedRanges.count - 1]
+            if range.lowerBound <= prev.upperBound {
+                mergedRanges[mergedRanges.count - 1] = prev.lowerBound..<max(prev.upperBound, range.upperBound)
+                continue
+            }
             let gap = trimmed[prev.upperBound..<range.lowerBound]
             if !gap.isEmpty && gap.unicodeScalars.allSatisfy({ joiners.contains($0) }) {
                 mergedRanges[mergedRanges.count - 1] = prev.lowerBound..<range.upperBound
@@ -490,22 +525,34 @@ public struct SubtitleCue: Identifiable, Codable, Equatable, Hashable, Sendable 
             if i == mergedRanges.count - 1 {
                 sliceEnd = trimmed.endIndex
             } else {
-                let nextWordStart = mergedRanges[i + 1].lowerBound
-                var cursor = mergedRanges[i].upperBound
-                while cursor < nextWordStart {
+                let nextWordStart = min(trimmed.endIndex, mergedRanges[i + 1].lowerBound)
+                var cursor = max(sliceStart, min(mergedRanges[i].upperBound, nextWordStart))
+                while cursor < nextWordStart && cursor < trimmed.endIndex {
                     let scalar = trimmed.unicodeScalars[cursor]
                     if CharacterSet.whitespacesAndNewlines.contains(scalar) || openingChars.contains(scalar) {
                         break
                     }
-                    cursor = trimmed.index(after: cursor)
+                    let next = trimmed.unicodeScalars.index(after: cursor)
+                    if next > nextWordStart {
+                        break
+                    }
+                    cursor = next
                 }
-                sliceEnd = cursor
+                sliceEnd = min(trimmed.endIndex, max(sliceStart, cursor))
             }
-            let slice = String(trimmed[sliceStart..<sliceEnd])
-            if !slice.isEmpty {
-                slices.append(slice)
+            if sliceStart < sliceEnd {
+                let slice = String(trimmed[sliceStart..<sliceEnd])
+                if !slice.isEmpty {
+                    slices.append(slice)
+                }
+                sliceStart = sliceEnd
             }
-            sliceStart = sliceEnd
+        }
+        if sliceStart < trimmed.endIndex {
+            let tail = String(trimmed[sliceStart..<trimmed.endIndex])
+            if !tail.isEmpty {
+                slices.append(tail)
+            }
         }
 
         return slices.isEmpty ? [trimmed] : slices
@@ -723,79 +770,189 @@ public struct GemmaModelOption: Identifiable, Equatable, Hashable, Sendable {
     public let shortName: String
     public let sizeDescription: String
     public let repoID: String
+    public let modelFileName: String
+    public let estimatedBytes: Int64
+    public let maxNumTokens: Int
+    public let minimumMacOSMajorVersion: Int
 
     public static let availableModels: [GemmaModelOption] = [
         GemmaModelOption(
-            id: "gemma-4-e4b-ane",
-            displayName: "Gemma 4 E4B (CoreML • ANE)",
-            shortName: "Gemma 4 E4B (ANE)",
-            sizeDescription: "~5.5 GB • Apple Neural Engine",
-            repoID: "mlboydaisuke/gemma-4-E4B-coreml"
-        ),
-        GemmaModelOption(
             id: "gemma-4-e2b-ane",
-            displayName: "Gemma 4 E2B (CoreML • ANE)",
-            shortName: "Gemma 4 E2B (ANE)",
-            sizeDescription: "~4.4 GB • Fast Apple Neural Engine",
-            repoID: "mlboydaisuke/gemma-4-E2B-coreml"
+            displayName: "Gemma 4 E2B (LiteRT • ANE)",
+            shortName: "Gemma 4 E2B (LiteRT ANE)",
+            sizeDescription: "~3.2 GB • Apple Neural Engine",
+            repoID: "litert-community/gemma-4-E2B-it-litert-lm",
+            modelFileName: "gemma-4-E2B-it_coreai_4k.litertlm",
+            estimatedBytes: 3_193_536_512,
+            maxNumTokens: 4096,
+            minimumMacOSMajorVersion: 27
         )
     ]
 
-    public static let defaultModel = availableModels[0] // Gemma 4 E4B (CoreML • ANE)
+    public static let defaultModel = availableModels[0] // Gemma 4 E2B (LiteRT • ANE)
 
     public static func resolve(_ query: String) -> GemmaModelOption? {
         let normalized = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalized.isEmpty else { return nil }
         if let exact = availableModels.first(where: {
             $0.id.lowercased() == normalized ||
-            $0.repoID.lowercased() == normalized
+            $0.repoID.lowercased() == normalized ||
+            $0.modelFileName.lowercased() == normalized
         }) {
             return exact
         }
-        if normalized.contains("e2b") {
-            return availableModels.first { $0.id == "gemma-4-e2b-ane" }
-        }
-        if normalized.contains("e4b") || normalized.contains("ane") || normalized.contains("coreml") {
-            return availableModels.first { $0.id == "gemma-4-e4b-ane" }
+        if normalized.contains("e2b") || normalized.contains("2b") || normalized.contains("ane") || normalized.contains("npu") || normalized.contains("coreai") || normalized.contains("litert") {
+            return availableModels[0]
         }
         return nil
     }
 }
 
+public enum ASREngineKind: String, Codable, Equatable, Hashable, Sendable {
+    case whisperKitANE
+    case qwen3ASRCoreAIANE
+    case qwen3ASRLiteRTGPU
+
+    public var isQwen3Family: Bool {
+        self == .qwen3ASRCoreAIANE || self == .qwen3ASRLiteRTGPU
+    }
+
+    public var acceleratorLabel: String {
+        switch self {
+        case .whisperKitANE, .qwen3ASRCoreAIANE:
+            return "Apple Neural Engine"
+        case .qwen3ASRLiteRTGPU:
+            return "LiteRT Metal GPU"
+        }
+    }
+}
+
+public enum ASREngineFamily: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case whisper
+    case qwen3ASR
+
+    public var id: String { rawValue }
+}
+
 public struct WhisperModelOption: Identifiable, Equatable, Hashable, Sendable {
-    public let id: String          // WhisperKit model variant identifier
+    public let id: String          // Model variant identifier
     public let displayName: String
     public let sizeDescription: String
     public let badge: String
+    public let engineKind: ASREngineKind
+    public let repoID: String?
+    public let modelFileName: String?
+    public let estimatedBytes: Int64
+    public let maxAudioWindowSeconds: TimeInterval
+    public let targetChunkSeconds: TimeInterval
+
+    public init(
+        id: String,
+        displayName: String,
+        sizeDescription: String,
+        badge: String,
+        engineKind: ASREngineKind = .whisperKitANE,
+        repoID: String? = nil,
+        modelFileName: String? = nil,
+        estimatedBytes: Int64 = 0,
+        maxAudioWindowSeconds: TimeInterval = 27.5,
+        targetChunkSeconds: TimeInterval = 18.0
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.sizeDescription = sizeDescription
+        self.badge = badge
+        self.engineKind = engineKind
+        self.repoID = repoID
+        self.modelFileName = modelFileName
+        self.estimatedBytes = estimatedBytes
+        self.maxAudioWindowSeconds = maxAudioWindowSeconds
+        self.targetChunkSeconds = targetChunkSeconds
+    }
 
     public static let availableModels: [WhisperModelOption] = [
         WhisperModelOption(
             id: "openai_whisper-tiny",
             displayName: "Whisper Tiny",
-            sizeDescription: "~75 MB • Fastest",
+            sizeDescription: "~75 MB • ANE Fastest",
             badge: "Fastest"
         ),
         WhisperModelOption(
             id: "openai_whisper-base",
             displayName: "Whisper Base",
-            sizeDescription: "~145 MB • Balanced",
+            sizeDescription: "~145 MB • ANE Balanced",
             badge: "Default"
         ),
         WhisperModelOption(
             id: "openai_whisper-small",
             displayName: "Whisper Small",
-            sizeDescription: "~485 MB • High Accuracy",
+            sizeDescription: "~485 MB • ANE Accurate",
             badge: "Accurate"
         ),
         WhisperModelOption(
             id: "openai_whisper-large-v3_turbo",
             displayName: "Whisper Large v3 Turbo",
-            sizeDescription: "~950 MB • Studio Quality",
+            sizeDescription: "~950 MB • ANE Studio",
             badge: "Best"
+        ),
+        WhisperModelOption(
+            id: "qwen3-asr-0.6b-coreai-ane",
+            displayName: "Qwen3-ASR 0.6B",
+            sizeDescription: "~773 MB • ANE Fast",
+            badge: "ANE Fast",
+            engineKind: .qwen3ASRCoreAIANE,
+            repoID: "Ray00000/Qwen3-ASR-0.6B-CoreAI-ANE",
+            modelFileName: "decoder.aimodel/main.mlirb",
+            estimatedBytes: 810_535_481,
+            maxAudioWindowSeconds: 24.0,
+            targetChunkSeconds: 16.0
+        ),
+        WhisperModelOption(
+            id: "qwen3-asr-1.7b-litert-gpu",
+            displayName: "Qwen3-ASR 1.7B",
+            sizeDescription: "~2.7 GB • Metal GPU",
+            badge: "GPU Accurate",
+            engineKind: .qwen3ASRLiteRTGPU,
+            repoID: "litert-community/Qwen3-ASR-1.7B",
+            modelFileName: "Qwen3-ASR-1.7B.litertlm",
+            estimatedBytes: 2_693_267_456,
+            maxAudioWindowSeconds: 27.5,
+            targetChunkSeconds: 18.0
         )
     ]
 
     public static let defaultModel = availableModels[1] // openai_whisper-base
+
+    public static func resolve(_ query: String) -> WhisperModelOption? {
+        let normalized = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return nil }
+        if let exact = availableModels.first(where: {
+            $0.id.lowercased() == normalized ||
+            $0.id.lowercased().hasSuffix(normalized) ||
+            $0.displayName.lowercased() == normalized
+        }) {
+            return exact
+        }
+        if normalized.contains("0.6") || normalized.contains("06b") {
+            return availableModels.first { $0.id == "qwen3-asr-0.6b-coreai-ane" }
+        }
+        if normalized.contains("qwen") || normalized.contains("1.7") {
+            return availableModels.first { $0.id == "qwen3-asr-1.7b-litert-gpu" }
+        }
+        if normalized.contains("turbo") || normalized.contains("large") {
+            return availableModels.first { $0.id == "openai_whisper-large-v3_turbo" }
+        }
+        if normalized.contains("small") {
+            return availableModels.first { $0.id == "openai_whisper-small" }
+        }
+        if normalized.contains("base") {
+            return availableModels.first { $0.id == "openai_whisper-base" }
+        }
+        if normalized.contains("tiny") {
+            return availableModels.first { $0.id == "openai_whisper-tiny" }
+        }
+        return nil
+    }
 }
 
 public enum SRTFormatter {

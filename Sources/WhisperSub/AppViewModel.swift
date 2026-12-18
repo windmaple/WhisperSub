@@ -90,7 +90,40 @@ public final class UserNotificationManager: NSObject, UNUserNotificationCenterDe
 
 @MainActor
 public final class AppViewModel: ObservableObject {
-    @Published public var selectedModel: WhisperModelOption = WhisperModelOption.defaultModel
+    private static let selectedModelDefaultsKey = "WhisperSub.selectedTranscriptionModelID"
+    private static let lastWhisperModelDefaultsKey = "WhisperSub.lastWhisperModelID"
+    private static let lastQwen3ModelDefaultsKey = "WhisperSub.lastQwen3ModelID"
+    private static let selectedGemmaModelDefaultsKey = "WhisperSub.selectedGemmaModelID"
+
+    @Published public var selectedModel: WhisperModelOption = WhisperModelOption.defaultModel {
+        didSet {
+            UserDefaults.standard.set(selectedModel.id, forKey: Self.selectedModelDefaultsKey)
+            switch selectedModel.engineKind {
+            case .whisperKitANE:
+                lastSelectedWhisperModel = selectedModel
+                UserDefaults.standard.set(selectedModel.id, forKey: Self.lastWhisperModelDefaultsKey)
+            case .qwen3ASRCoreAIANE, .qwen3ASRLiteRTGPU:
+                lastSelectedQwen3Model = selectedModel
+                UserDefaults.standard.set(selectedModel.id, forKey: Self.lastQwen3ModelDefaultsKey)
+            }
+        }
+    }
+    @Published public var lastSelectedWhisperModel: WhisperModelOption = WhisperModelOption.defaultModel
+    @Published public var lastSelectedQwen3Model: WhisperModelOption = WhisperModelOption.availableModels.last(where: { $0.engineKind.isQwen3Family }) ?? WhisperModelOption.defaultModel
+
+    public var selectedASRFamily: ASREngineFamily {
+        get { selectedModel.engineKind.isQwen3Family ? .qwen3ASR : .whisper }
+        set {
+            let current: ASREngineFamily = selectedModel.engineKind.isQwen3Family ? .qwen3ASR : .whisper
+            guard newValue != current else { return }
+            switch newValue {
+            case .whisper:
+                selectedModel = lastSelectedWhisperModel
+            case .qwen3ASR:
+                selectedModel = lastSelectedQwen3Model
+            }
+        }
+    }
     @Published public var originalVideoURL: URL?
     @Published public var originalVideoMetadata: VideoMetadata?
     @Published public var videoURL: URL?
@@ -130,7 +163,11 @@ public final class AppViewModel: ObservableObject {
     @Published public var translationProgress: Double = 0.0
     @Published public var translatedLanguage: TranslationLanguage?
 
-    @Published public var selectedGemmaModel: GemmaModelOption = GemmaModelOption.defaultModel
+    @Published public var selectedGemmaModel: GemmaModelOption = GemmaModelOption.defaultModel {
+        didSet {
+            UserDefaults.standard.set(selectedGemmaModel.id, forKey: Self.selectedGemmaModelDefaultsKey)
+        }
+    }
     @Published public var autoReviewWithGemma: Bool = false
     @Published public var gemmaCustomInstructions: String = ""
     @Published public var isReviewingWithGemma: Bool = false
@@ -152,8 +189,8 @@ public final class AppViewModel: ObservableObject {
     @Published public var activeNotificationBanner: CompletionNotificationBanner?
 
     public let transcriptionService = WhisperTranscriptionService()
-    public let translationService = SubtitleTranslationService()
-    public let gemmaReviewService = GemmaReviewService()
+    public let gemmaReviewService: GemmaReviewService
+    public let translationService: SubtitleTranslationService
     private var timeObserverToken: Any?
     private weak var observedPlayer: AVPlayer?
     private var activeProcessingTask: Task<Void, Never>?
@@ -162,6 +199,25 @@ public final class AppViewModel: ObservableObject {
     private var lastManualSeekDate: Date?
 
     public init() {
+        let gemma = GemmaReviewService()
+        self.gemmaReviewService = gemma
+        self.translationService = SubtitleTranslationService(gemmaService: gemma)
+        if let savedWhisperID = UserDefaults.standard.string(forKey: Self.lastWhisperModelDefaultsKey),
+           let whisperModel = WhisperModelOption.availableModels.first(where: { $0.id == savedWhisperID && $0.engineKind == .whisperKitANE }) {
+            self.lastSelectedWhisperModel = whisperModel
+        }
+        if let savedQwen3ID = UserDefaults.standard.string(forKey: Self.lastQwen3ModelDefaultsKey),
+           let qwenModel = WhisperModelOption.availableModels.first(where: { $0.id == savedQwen3ID && $0.engineKind != .whisperKitANE }) {
+            self.lastSelectedQwen3Model = qwenModel
+        }
+        if let savedID = UserDefaults.standard.string(forKey: Self.selectedModelDefaultsKey),
+           let savedModel = WhisperModelOption.availableModels.first(where: { $0.id == savedID }) {
+            self.selectedModel = savedModel
+        }
+        if let savedGemmaID = UserDefaults.standard.string(forKey: Self.selectedGemmaModelDefaultsKey),
+           let gemmaModel = GemmaModelOption.availableModels.first(where: { $0.id == savedGemmaID }) {
+            self.selectedGemmaModel = gemmaModel
+        }
         UserNotificationManager.shared.configure()
     }
 
@@ -782,7 +838,7 @@ public final class AppViewModel: ObservableObject {
         let gemmaModel = selectedGemmaModel
         let gemmaNotes = gemmaCustomInstructions
         let targetLang = targetLanguage
-        let useDirectWhisperTranslate = useWhisperDirectAudioTranslate && targetLang.id == "en" && subtitleDisplayMode == .translatedOnly
+        let useDirectWhisperTranslate = model.engineKind == .whisperKitANE && useWhisperDirectAudioTranslate && targetLang.id == "en" && subtitleDisplayMode == .translatedOnly
 
         activeProcessingTask = Task { [self] in
             defer {
@@ -800,7 +856,7 @@ public final class AppViewModel: ObservableObject {
                 // Clear stale subtitles so the right pane reflects the live working transcription
                 self.cues = []
                 self.srtText = ""
-                statusMessage = "Preparing \(model.displayName) on Apple Neural Engine…"
+                statusMessage = "Preparing \(model.displayName) on \(model.engineKind.acceleratorLabel)…"
 
                 var generatedCues = try await transcriptionService.transcribeVideo(
                     videoURL: targetVideoURL,
@@ -835,10 +891,12 @@ public final class AppViewModel: ObservableObject {
                 if !useDirectWhisperTranslate && shouldAutoTranslate && !generatedCues.isEmpty {
                     isTranslating = true
                     translationProgress = 0.0
-                    statusMessage = "Translating \(generatedCues.count) subtitle segments to \(targetLang.displayName)…"
+                    statusMessage = "Translating \(generatedCues.count) subtitle segments to \(targetLang.displayName) with \(gemmaModel.shortName)…"
                     generatedCues = try await translationService.translateCues(
                         generatedCues,
                         to: targetLang,
+                        modelOption: gemmaModel,
+                        customInstructions: gemmaNotes,
                         progressHandler: { completed, total, partialCues in
                             Task { @MainActor [weak self] in
                                 guard let self, total > 0, !Task.isCancelled else { return }
@@ -866,42 +924,44 @@ public final class AppViewModel: ObservableObject {
                         switchToBilingualIfOriginalOnly: true,
                         saveForVideo: targetVideoURL
                     )
+                }
 
-                    if shouldAutoGemmaReview {
-                        isReviewingWithGemma = true
-                        gemmaReviewProgress = 0.0
-                        statusMessage = "Reviewing & revising \(generatedCues.count) cues with \(gemmaModel.shortName)…"
-                        let reviewResult = try await gemmaReviewService.reviewAndReviseCues(
-                            generatedCues,
-                            targetLanguage: targetLang,
-                            modelOption: gemmaModel,
-                            customInstructions: gemmaNotes,
-                            progressHandler: { completed, total, partialCues, revisedSoFar in
-                                Task { @MainActor [weak self] in
-                                    guard let self, total > 0, !Task.isCancelled else { return }
-                                    self.gemmaReviewProgress = Double(completed) / Double(total)
-                                    if completed > 0 {
-                                        self.applyWorkingCues(
-                                            partialCues,
-                                            translatedLanguage: targetLang,
-                                            revisedCount: revisedSoFar,
-                                            switchToBilingualIfOriginalOnly: true,
-                                            saveForVideo: targetVideoURL
-                                        )
-                                    }
+                if shouldAutoGemmaReview && !generatedCues.isEmpty {
+                    let hasTranslations = generatedCues.contains(where: { $0.hasTranslation })
+                    let reviewLang: TranslationLanguage? = hasTranslations ? targetLang : nil
+                    isReviewingWithGemma = true
+                    gemmaReviewProgress = 0.0
+                    statusMessage = "Reviewing & revising \(generatedCues.count) \(hasTranslations ? "translated " : "")cues with \(gemmaModel.shortName)…"
+                    let reviewResult = try await gemmaReviewService.reviewAndReviseCues(
+                        generatedCues,
+                        targetLanguage: reviewLang,
+                        modelOption: gemmaModel,
+                        customInstructions: gemmaNotes,
+                        progressHandler: { completed, total, partialCues, revisedSoFar in
+                            Task { @MainActor [weak self] in
+                                guard let self, total > 0, !Task.isCancelled else { return }
+                                self.gemmaReviewProgress = Double(completed) / Double(total)
+                                if completed > 0 {
+                                    self.applyWorkingCues(
+                                        partialCues,
+                                        translatedLanguage: reviewLang,
+                                        revisedCount: revisedSoFar,
+                                        switchToBilingualIfOriginalOnly: hasTranslations,
+                                        saveForVideo: targetVideoURL
+                                    )
                                 }
                             }
-                        )
-                        generatedCues = reviewResult.cues
-                        self.lastGemmaRevisedCount = reviewResult.revisedCount
-                        isReviewingWithGemma = false
-                        gemmaReviewProgress = 1.0
-                        self.postCompletionNotification(
-                            title: "Gemma 4 Revision Complete",
-                            message: "Reviewed \(reviewResult.cues.count) cues and revised \(reviewResult.revisedCount) segment(s) with \(gemmaModel.shortName).",
-                            systemImage: "sparkles"
-                        )
-                    }
+                        }
+                    )
+                    generatedCues = reviewResult.cues
+                    self.lastGemmaRevisedCount = reviewResult.revisedCount
+                    isReviewingWithGemma = false
+                    gemmaReviewProgress = 1.0
+                    self.postCompletionNotification(
+                        title: "Gemma 4 Revision Complete",
+                        message: "Reviewed \(reviewResult.cues.count) cues and revised \(reviewResult.revisedCount) segment(s) with \(gemmaModel.shortName).",
+                        systemImage: "sparkles"
+                    )
                 }
 
                 try Task.checkCancellation()
@@ -920,6 +980,8 @@ public final class AppViewModel: ObservableObject {
                         } else {
                             self.statusMessage = "Transcribed & translated \(generatedCues.count) segments (\(lang.displayName)) → \(savedURL.lastPathComponent)."
                         }
+                    } else if shouldAutoGemmaReview && self.hasGemmaReviewedCues {
+                        self.statusMessage = "Transcribed & Gemma-revised \(generatedCues.count) segments (\(self.lastGemmaRevisedCount) refined) → \(savedURL.lastPathComponent)."
                     } else {
                         self.statusMessage = "Transcribed \(generatedCues.count) subtitle segments and saved \(savedURL.lastPathComponent)."
                     }
@@ -972,10 +1034,12 @@ public final class AppViewModel: ObservableObject {
                 activeProcessingTask = nil
             }
             do {
-                statusMessage = "Translating \(sourceCues.count) subtitle segments to \(targetLang.displayName)…"
+                statusMessage = "Translating \(sourceCues.count) subtitle segments to \(targetLang.displayName) with \(gemmaModel.shortName)…"
                 var translatedCues = try await translationService.translateCues(
                     sourceCues,
                     to: targetLang,
+                    modelOption: gemmaModel,
+                    customInstructions: gemmaNotes,
                     progressHandler: { completed, total, partialCues in
                         Task { @MainActor [weak self] in
                             guard let self, total > 0, !Task.isCancelled else { return }
@@ -1082,10 +1146,10 @@ public final class AppViewModel: ObservableObject {
         isBusy = true
         errorMessage = nil
 
-        let targetLang = targetLanguage
         let gemmaModel = selectedGemmaModel
         let gemmaNotes = gemmaCustomInstructions
-        let needsInitialTranslation = !hasTranslatedCues || translatedLanguage != targetLang
+        let reviewingTranslations = hasTranslatedCues
+        let reviewLang: TranslationLanguage? = reviewingTranslations ? (translatedLanguage ?? targetLanguage) : nil
         let activeVideoURL = videoURL
 
         activeProcessingTask = Task { [self] in
@@ -1096,48 +1160,15 @@ public final class AppViewModel: ObservableObject {
                 activeProcessingTask = nil
             }
             do {
-                var workingCues = self.cues
-
-                if needsInitialTranslation {
-                    isTranslating = true
-                    translationProgress = 0.0
-                    statusMessage = "Translating \(workingCues.count) subtitle segments to \(targetLang.displayName) before Gemma 4 review…"
-                    workingCues = try await translationService.translateCues(
-                        workingCues,
-                        to: targetLang,
-                        progressHandler: { completed, total, partialCues in
-                            Task { @MainActor [weak self] in
-                                guard let self, total > 0, !Task.isCancelled else { return }
-                                self.translationProgress = Double(completed) / Double(total)
-                                self.applyWorkingCues(
-                                    partialCues,
-                                    translatedLanguage: targetLang,
-                                    revisedCount: 0,
-                                    switchToBilingualIfOriginalOnly: true
-                                )
-                            }
-                        }
-                    )
-                    isTranslating = false
-                    translationProgress = 1.0
-                    try Task.checkCancellation()
-
-                    self.applyWorkingCues(
-                        workingCues,
-                        translatedLanguage: targetLang,
-                        revisedCount: 0,
-                        switchToBilingualIfOriginalOnly: true,
-                        saveForVideo: activeVideoURL
-                    )
-                }
+                let workingCues = self.cues
 
                 isReviewingWithGemma = true
                 gemmaReviewProgress = 0.0
-                statusMessage = "Reviewing & revising \(workingCues.count) translated cues with \(gemmaModel.shortName)…"
+                statusMessage = "Reviewing & revising \(workingCues.count) \(reviewingTranslations ? "translated " : "")cues with \(gemmaModel.shortName)…"
 
                 let reviewResult = try await gemmaReviewService.reviewAndReviseCues(
                     workingCues,
-                    targetLanguage: targetLang,
+                    targetLanguage: reviewLang,
                     modelOption: gemmaModel,
                     customInstructions: gemmaNotes,
                     progressHandler: { completed, total, partialCues, revisedSoFar in
@@ -1147,9 +1178,9 @@ public final class AppViewModel: ObservableObject {
                             if completed > 0 {
                                 self.applyWorkingCues(
                                     partialCues,
-                                    translatedLanguage: targetLang,
+                                    translatedLanguage: reviewLang,
                                     revisedCount: revisedSoFar,
-                                    switchToBilingualIfOriginalOnly: true,
+                                    switchToBilingualIfOriginalOnly: reviewingTranslations,
                                     saveForVideo: activeVideoURL
                                 )
                             }
@@ -1160,9 +1191,9 @@ public final class AppViewModel: ObservableObject {
 
                 self.applyWorkingCues(
                     reviewResult.cues,
-                    translatedLanguage: targetLang,
+                    translatedLanguage: reviewLang,
                     revisedCount: reviewResult.revisedCount,
-                    switchToBilingualIfOriginalOnly: true,
+                    switchToBilingualIfOriginalOnly: reviewingTranslations,
                     saveForVideo: activeVideoURL
                 )
                 self.gemmaReviewProgress = 1.0
@@ -1203,13 +1234,15 @@ public final class AppViewModel: ObservableObject {
     public func revertGemmaRevisions() {
         guard hasGemmaRevisions, !isBusy else { return }
         let restoredCues = cues.map { cue in
-            let restored = cue.preReviewTranslatedText ?? cue.translatedText
+            let restoredText = cue.preReviewText ?? cue.text
+            let restoredTranslation = cue.preReviewTranslatedText ?? cue.translatedText
             return SubtitleCue(
                 id: cue.id,
                 startTime: cue.startTime,
                 endTime: cue.endTime,
-                text: cue.text,
-                translatedText: restored,
+                text: restoredText,
+                translatedText: restoredTranslation,
+                preReviewText: nil,
                 preReviewTranslatedText: nil,
                 isReviewedByGemma: false,
                 wordTimings: cue.wordTimings
@@ -1222,7 +1255,7 @@ public final class AppViewModel: ObservableObject {
             revisedCount: 0,
             saveForVideo: videoURL
         )
-        statusMessage = "Reverted Gemma 4 revisions back to initial draft translation."
+        statusMessage = "Reverted Gemma 4 revisions back to pre-review draft."
     }
 
     public func clearTranslations() {

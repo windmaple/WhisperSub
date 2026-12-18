@@ -10,15 +10,20 @@ let package = Package(
         .executable(name: "WhisperSub", targets: ["WhisperSub"])
     ],
     dependencies: [
-        .package(url: "https://github.com/argmaxinc/WhisperKit.git", from: "0.9.0"),
-        .package(url: "https://github.com/john-rocky/CoreML-LLM.git", branch: "main")
+        .package(url: "https://github.com/argmaxinc/WhisperKit.git", from: "0.9.0")
     ],
     targets: [
+        // Official Google AI Edge LiteRT-LM v0.21.0 macOS binary (avoids cloning the 528 MB monorepo history)
+        .binaryTarget(
+            name: "CLiteRTLM_mac",
+            url: "https://github.com/google-ai-edge/LiteRT-LM/releases/download/v0.21.0/CLiteRTLM_mac.xcframework.zip",
+            checksum: "66eaa42dd57674203788a013d002fc6ac16da82a2608b84ebe25f98ac5da224e"
+        ),
         .executableTarget(
             name: "WhisperSub",
             dependencies: [
                 .product(name: "WhisperKit", package: "WhisperKit"),
-                .product(name: "CoreMLLLM", package: "CoreML-LLM")
+                .target(name: "CLiteRTLM_mac")
             ],
             path: "Sources/WhisperSub",
             swiftSettings: [
